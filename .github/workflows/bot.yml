@@ -19,18 +19,30 @@ jobs:
       PASSWORD: ${{ secrets.PASSWORD }}
     steps:
       - uses: actions/checkout@v4
-      - if: inputs.version == 'python'
+
+      - name: Setup Python
+        if: inputs.version == 'python'
         uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-      - if: inputs.version == 'python'
-        run: |
-          pip install python-telegram-bot==21.6 playwright==1.49.0
-          playwright install --with-deps chromium
-          python -u bot.py
-      - if: inputs.version == 'java'
+        with:
+          python-version: '3.12'
+      - name: Install libraries
+        if: inputs.version == 'python'
+        run: pip install python-telegram-bot==21.6 playwright==1.49.0
+      - name: Install browser
+        if: inputs.version == 'python'
+        run: playwright install --with-deps chromium
+      - name: Start bot
+        if: inputs.version == 'python'
+        run: python -u bot.py
+
+      - name: Setup Java
+        if: inputs.version == 'java'
         uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
-      - if: inputs.version == 'java'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Run Java bot
+        if: inputs.version == 'java'
         working-directory: java
         run: |
           mvn -q -B compile
