@@ -43,15 +43,44 @@ def matches(text, kw, t, venue, d):
 
 async def open_session(p):
     browser = await p.chromium.launch()
-    page = await browser.new_page()
-    page.set_default_timeout(15000)
-    page.on("dialog", lambda x: asyncio.create_task(x.accept()))
-    await page.goto(URL, wait_until="domcontentloaded")
-    await page.fill("#id_username", REG_NO)
-    await page.fill("#id_password", PASSWORD)
-    await page.click("button[type=submit]")
-    await page.wait_for_load_state("networkidle")
-    return browser, page
+    try:
+        context = await browser.new_context()
+        context.set_default_timeout(20000)
+        page = await context.new_page()
+
+        # 1. Sign in
+        await page.goto(URL, wait_until="domcontentloaded")
+        await page.fill("#id_username", REG_NO)
+        await page.fill("#id_password", PASSWORD)
+        await page.click("button[type=submit]")
+        try:
+            await page.wait_for_selector("#id_password", state="detached")
+        except Exception:
+            raise RuntimeError("Login failed. Check the REG_NO and PASSWORD secrets.")
+        await page.wait_for_load_state("networkidle")
+
+        # 2. On the welcome page, click Learner Portal
+        link = page.get_by_text("Learner Portal").last
+        if "accounts.saveetha.in" in page.url and await link.count():
+            await link.click()
+            await page.wait_for_timeout(4000)
+
+        # 3. Open the booking page in a new tab and close the others
+        new_page = await context.new_page()
+        for old in context.pages:
+            if old != new_page:
+                await old.close()
+        new_page.on("dialog", lambda x: asyncio.create_task(x.accept()))
+        await new_page.goto(URL, wait_until="domcontentloaded")
+        await new_page.wait_for_load_state("networkidle")
+
+        if not await new_page.locator("select").count():
+            where = new_page.url.split("?")[0]
+            raise RuntimeError(f"Booking page did not open. Bot ended up at {where}")
+        return browser, new_page
+    except BaseException:
+        await browser.close()
+        raise
 
 async def search(page, kw, d):
     await page.goto(URL, wait_until="domcontentloaded")
@@ -98,6 +127,9 @@ async def run(bot, args, button="Book Now", repeat=False):
             except Exception as e:
                 fails += 1
                 print("error:", e)
+                if page and fails == 1:
+                    try: await bot.send_photo(CHAT_ID, await page.screenshot())
+                    except Exception: pass
                 if browser: await browser.close()
                 browser = page = None
                 if not repeat or fails >= 5:
