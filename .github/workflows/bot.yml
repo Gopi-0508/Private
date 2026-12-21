@@ -9,7 +9,7 @@ on:
 concurrency: slotbot
 jobs:
   run:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
       TZ: Asia/Kolkata
