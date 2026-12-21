@@ -6,7 +6,7 @@ from telegram.ext import Application, MessageHandler, filters
 TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = int(os.environ["CHAT_ID"])
 REG_NO, PASSWORD = os.environ["REG_NO"], os.environ["PASSWORD"]
-EVENT = os.getenv("EVENT_LABEL", "25-26-EVENTDAY-04")
+EVENT = os.getenv("EVENT_LABEL", "")  # empty = keep Event Term on "All"
 PURPOSE = "To attend the scheduled session"  # change this text if you like
 URL = "https://learner.saveetha.in/academicevents/event-booking/"
 EVERY = 3
@@ -86,14 +86,21 @@ async def open_session(p):
 async def search(page, kw, d):
     await page.goto(URL, wait_until="domcontentloaded")
     if await page.locator("#id_password").count(): raise RuntimeError("Logged out")
-    await page.select_option("select", label=EVENT)
+
+    if EVENT:
+        await page.locator("select").first.select_option(label=EVENT)
+
     if d:
         for label in ("From Date", "To Date"):
             await page.locator(f"label:has-text('{label}')").locator("..").locator("input").fill(f"{d:%Y-%m-%d}")
-    await page.fill("input[placeholder='Search by slot name']", kw)
-    await page.click("button:has-text('Apply')")
-    await page.wait_for_load_state("networkidle")
-    await page.wait_for_timeout(700)
+
+    await page.locator("label:has-text('Event Title')").locator("..").locator("input").fill(kw)
+
+    # The filter needs Apply pressed two times
+    for _ in range(2):
+        await page.click("button:has-text('Apply')")
+        await page.wait_for_load_state("networkidle")
+        await page.wait_for_timeout(1500)
 
 async def act(page, args, button):
     """Clicks `button` on the first matching card. Returns True if clicked."""
