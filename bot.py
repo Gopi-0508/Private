@@ -7,6 +7,7 @@ TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = int(os.environ["CHAT_ID"])
 REG_NO, PASSWORD = os.environ["REG_NO"], os.environ["PASSWORD"]
 EVENT = os.getenv("EVENT_LABEL", "25-26-EVENTDAY-04")
+PURPOSE = "To attend the scheduled session"  # change this text if you like
 URL = "https://learner.saveetha.in/academicevents/event-booking/"
 EVERY = 3
 CARDS = "div.card.shadow-sm.border-0.h-100"
@@ -103,7 +104,7 @@ async def act(page, args, button):
         btn = card.locator(f"button:has-text('{button}')")
         if not await btn.count(): continue
         purpose = card.locator("input[placeholder='Purpose for attending']")
-        if await purpose.count(): await purpose.fill("Purpose for attending")
+        if await purpose.count(): await purpose.fill(PURPOSE)
         await btn.first.click()
         await page.wait_for_load_state("networkidle")
         await page.wait_for_timeout(1000)
