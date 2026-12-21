@@ -1,0 +1,38 @@
+name: Slot Bot
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        type: choice
+        options: [python, java]
+        default: python
+concurrency: slotbot
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      TZ: Asia/Kolkata
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      CHAT_ID: ${{ secrets.CHAT_ID }}
+      REG_NO: ${{ secrets.REG_NO }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: inputs.version == 'python'
+        uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - if: inputs.version == 'python'
+        run: |
+          pip install python-telegram-bot==21.6 playwright==1.49.0
+          playwright install --with-deps chromium
+          python -u bot.py
+      - if: inputs.version == 'java'
+        uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - if: inputs.version == 'java'
+        working-directory: java
+        run: |
+          mvn -q -B compile
+          mvn -q -B exec:java -Dexec.mainClass=com.microsoft.playwright.CLI -Dexec.args="install --with-deps chromium"
+          mvn -q -B exec:java -Dexec.mainClass=Bot
