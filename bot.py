@@ -9,7 +9,7 @@ REG_NO, PASSWORD = os.environ["REG_NO"], os.environ["PASSWORD"]
 EVENT = os.getenv("EVENT_LABEL", "")  # empty = keep Event Term on "All"
 PURPOSE = "To attend the scheduled session"  # change this text if you like
 URL = "https://learner.saveetha.in/academicevents/event-booking/"
-EVERY = 3
+EVERY = 30  # seconds between checks
 CARDS = "div.card.shadow-sm.border-0.h-100"
 tasks = {}
 
@@ -79,7 +79,9 @@ async def open_session(p):
             where = new_page.url.split("?")[0]
             raise RuntimeError(f"Booking page did not open. Bot ended up at {where}")
         return browser, new_page
-    except BaseException:
+    except Exception:
+        try: await context.pages[-1].screenshot(path="error.png")
+        except Exception: pass
         await browser.close()
         raise
 
@@ -135,8 +137,10 @@ async def run(bot, args, button="Book Now", repeat=False):
             except Exception as e:
                 fails += 1
                 print("error:", e)
-                if page and fails == 1:
-                    try: await bot.send_photo(CHAT_ID, await page.screenshot())
+                if fails == 1:
+                    try:
+                        shot = await page.screenshot() if page else open("error.png", "rb").read()
+                        await bot.send_photo(CHAT_ID, shot)
                     except Exception: pass
                 if browser: await browser.close()
                 browser = page = None
