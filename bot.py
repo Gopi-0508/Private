@@ -11,11 +11,14 @@ URL = "https://learner.saveetha.in/academicevents/event-booking/"
 EVERY = 1        # seconds between refreshes (slower if the page takes longer)
 MAX_SLOTS = 10
 MAX_TRIES = 3    # clicks per slot if the portal does not accept the booking
+KEEPALIVE = 60   # idle refresh, keeps the login alive
+RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "0"))  # 0 = run forever
+STATE = "state.txt"  # unfinished command, resumed after a restart
 CARDS = "div.card.shadow-sm.border-0.h-100"
 # Your short timings: @8, @10, @1 (24-hour start hour -> real start time)
 SESSIONS = {8: (8, 0), 10: (9, 45), 13: (13, 15)}
-task = None
-pending = []
+batch = None             # the command being worked on
+wake = asyncio.Event()   # set when a new command arrives
 
 class Busy(Exception):
     pass
@@ -81,6 +84,23 @@ async def goto(page):
     if r and (r.status == 429 or r.status >= 500):
         raise Busy(f"Portal returned {r.status}")
 
+def track(page):
+    """Remembers which requests are still loading."""
+    page.busy = set()
+    kinds = ("document", "script", "xhr", "fetch")
+    page.on("request", lambda r: page.busy.add(r) if r.resource_type in kinds else None)
+    page.on("requestfinished", lambda r: page.busy.discard(r))
+    page.on("requestfailed", lambda r: page.busy.discard(r))
+
+async def settle(page):
+    """Waits only as long as the page is really loading."""
+    await page.wait_for_timeout(100)
+    for _ in range(200):
+        if not page.busy: break
+        await page.wait_for_timeout(50)
+    await page.wait_for_load_state("domcontentloaded")
+    await page.wait_for_timeout(50)
+
 async def open_session(p):
     browser = await p.chromium.launch()
     try:
@@ -102,6 +122,7 @@ async def open_session(p):
         new_page = await context.new_page()
         for old in context.pages:
             if old != new_page: await old.close()
+        track(new_page)
         new_page.on("dialog", lambda x: asyncio.create_task(x.accept()))
         await goto(new_page)
         return browser, new_page
@@ -112,6 +133,7 @@ async def open_session(p):
 async def load(page, jobs):
     """Refreshes the booking page (same tab, same login)."""
     await goto(page)
+    await settle(page)
     if await page.locator("#id_password").count(): raise RuntimeError("Logged out")
     dates = [j["date"] for j in jobs if j["date"]]
     if dates:
@@ -119,8 +141,7 @@ async def load(page, jobs):
         await page.locator("label:has-text('To Date')").locator("..").locator("input").fill(f"{last:%Y-%m-%d}")
     for _ in range(2):  # Apply must be pressed twice
         await page.click("button:has-text('Apply')")
-        await page.wait_for_load_state("networkidle")
-        await page.wait_for_timeout(500)
+        await settle(page)
         if await is_down(page): raise Busy("Portal busy")
 
 async def click_first(page, jobs, button):
@@ -134,12 +155,13 @@ async def click_first(page, jobs, button):
             if not await btn.first.is_enabled(): continue  # full or closed
             box = card.locator("input[placeholder='Purpose for attending']")
             if await box.count(): await box.fill(PURPOSE)
+            if job not in jobs: return None  # stopped meanwhile
             jobs.remove(job)
             job["tries"] += 1
             try:
                 await btn.first.click()
-                await page.wait_for_load_state("networkidle")
-                await page.wait_for_timeout(800)
+                await settle(page)
+                await page.wait_for_timeout(500)
             except Exception as e:
                 print("click:", e)  # verify() finds out what happened
             return job, i
@@ -169,50 +191,109 @@ async def send(bot, text, photo=None):
     try: await bot.send_message(CHAT_ID, text)
     except Exception as e: print("message:", e)
 
-async def run(bot, button, repeat, start):
-    errors, failed = 0, []
-    done_word = "Booked" if button == "Book Now" else "Unbooked"
-    loop = asyncio.get_running_loop()
-    if start:
-        await asyncio.sleep(max(0, (start - datetime.now()).total_seconds() - 60))
+def save(b):
+    """Writes the unfinished command (empty file = nothing to do)."""
+    with open(STATE, "w") as f:
+        if b and b["jobs"]:
+            f.write(b["prefix"] + " " + " ; ".join(j["text"] for j in b["jobs"]))
+
+def make_batch(text):
+    """Turns a command into a batch. Returns None if it is not a booking command."""
+    m = re.match(r"\s*[!/]?\s*(\w+)\s*(.*)", text, re.S)
+    cmd, rest = (m[1].lower(), m[2].strip()) if m else ("", "")
+    if cmd not in ("book", "scan", "at", "unbook"): return None
+    start, prefix = None, cmd
+    if cmd == "at":
+        a = re.match(r"(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)\s+(.+)", rest, re.I | re.S)
+        if not a: raise ValueError("Use: at 7:00 PM slot1 ; slot2")
+        t = parse_time(a[1], short=False)
+        start = datetime.now().replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+        prefix, rest = f"at {t:%H:%M}", a[2]
+    jobs = [parse(x.strip()) for x in re.split(r"[;\n]", rest) if x.strip()]
+    if not 0 < len(jobs) <= MAX_SLOTS: raise ValueError(f"Give 1 to {MAX_SLOTS} slots.")
+    return {"jobs": jobs, "failed": [], "start": start, "prefix": prefix,
+            "button": "Cancel" if cmd == "unbook" else "Book Now",
+            "repeat": cmd in ("scan", "at")}
+
+async def finish(bot, b):
+    global batch
+    done = "booked" if b["button"] == "Book Now" else "unbooked"
+    left = "\n".join(j["text"] for j in b["failed"] + b["jobs"])
+    batch = None
+    save(None)
+    await send(bot, f"Finished. Not {done}:\n{left}" if left else f"Finished. All {done}.")
+
+async def book_once(bot, page, b):
+    """One refresh and at most one click."""
+    await load(page, b["jobs"])
+    clicked = await click_first(page, b["jobs"], b["button"])
+    if not clicked: return False
+    job, i = clicked
+    state, shot = await verify(page, job, i, b["button"])
+    if state == "done":
+        word = "Booked" if b["button"] == "Book Now" else "Unbooked"
+        await send(bot, f"✅ {word}: {job['text']}", shot)
+    elif state == "failed" and b["repeat"] and job["tries"] < MAX_TRIES:
+        b["jobs"].append(job)  # button still there, so try again
+        await asyncio.sleep(EVERY)
+    else:
+        b["failed"].append(job)
+        await send(bot, f"⚠️ Not confirmed, check manually: {job['text']}", shot)
+    if batch is b: save(b)
+    return True
+
+async def pause(seconds):
+    """Sleeps, but wakes at once when a command arrives."""
+    try: await asyncio.wait_for(wake.wait(), max(0, seconds))
+    except asyncio.TimeoutError: pass
+    wake.clear()
+
+async def worker(app):
+    """Owns one logged-in browser for the whole run."""
+    bot, loop = app.bot, asyncio.get_running_loop()
+    end = loop.time() + RUN_MINUTES * 60 if RUN_MINUTES else float("inf")
+    errors, last, greeted = 0, 0, False
     async with async_playwright() as p:
         browser = page = None
-        while pending:
+        while loop.time() < end:
+            b = batch
             try:
-                if not page: browser, page = await open_session(p)
-                if start:  # logged in early, now wait for the exact time
-                    await asyncio.sleep(max(0, (start - datetime.now()).total_seconds()))
-                    start = None
-                tick = loop.time()
-                await load(page, pending)
-                clicked = await click_first(page, pending, button)
-                errors = 0
-                if clicked:
-                    job, i = clicked
-                    state, shot = await verify(page, job, i, button)
-                    if state == "done":
-                        await send(bot, f"✅ {done_word}: {job['text']}", shot)
-                    elif state == "failed" and repeat and job["tries"] < MAX_TRIES:
-                        pending.append(job)  # button still there, so try again
-                        await asyncio.sleep(EVERY)
-                    else:
-                        failed.append(job)
-                        await send(bot, f"⚠️ Not confirmed, check manually: {job['text']}", shot)
+                if not page:
+                    browser, page = await open_session(p)
+                    last = 0
+                    if not greeted: await send(bot, "Logged in. Ready for commands.")
+                    greeted = True
+                wait = (b["start"] - datetime.now()).total_seconds() if b and b["start"] else 0
+                if not b or wait > 0:   # idle: stay logged in
+                    if loop.time() - last >= KEEPALIVE:
+                        await load(page, [])
+                        last = loop.time()
+                    errors = 0
+                    await pause(min(KEEPALIVE, wait) if b else KEEPALIVE)
                     continue
-                if not repeat: break
-                await asyncio.sleep(max(0, EVERY - (loop.time() - tick)))
+                tick = loop.time()
+                clicked = await book_once(bot, page, b)
+                errors, last = 0, loop.time()
+                if batch is not b: continue  # stopped
+                if not b["jobs"] or (not b["repeat"] and not clicked):
+                    await finish(bot, b)
+                elif not clicked:
+                    await pause(EVERY - (loop.time() - tick))
             except Exception as e:
                 errors += 1
                 print("error:", e)
-                if errors == 1: await send(bot, f"Problem, retrying: {str(e)[:200]}")
-                if browser: await browser.close()
+                if errors == 2: await send(bot, f"Problem, retrying: {str(e)[:200]}")
+                if browser:
+                    try: await browser.close()
+                    except Exception: pass
                 browser = page = None
-                limit = 10 if not repeat else None if isinstance(e, Busy) else 5
-                if limit and errors >= limit: break
-                await asyncio.sleep(min(3 * 2 ** min(errors - 1, 4), 30))
+                if b and batch is b and not b["repeat"] and errors >= 10:
+                    await finish(bot, b)
+                slowest = 30 if isinstance(e, Busy) or errors < 5 else 300
+                await asyncio.sleep(min(3 * 2 ** min(errors - 1, 7), slowest) if errors > 1 else 1)
         if browser: await browser.close()
-    left = "\n".join(j["text"] for j in failed + pending)
-    await send(bot, f"Finished. Not {done_word.lower()}:\n{left}" if left else f"Finished. All {done_word.lower()}.")
+    if batch: await send(bot, "Restarting. Your command will resume.")
+    app.stop_running()
 
 HELP = """book / scan / unbook slot1 ; slot2
 Example: scan module @8 1851 ; viva @10 1611 ; CIA I @1 4731 #25-12-2026
@@ -222,49 +303,39 @@ at 7:00 PM slot1 ; slot2
 status, stop"""
 
 async def on_message(update, context):
-    global task, pending
+    global batch
     msg = update.message
     if not msg or msg.chat_id != CHAT_ID: return
-    # Works with "scan ...", "!scan ..." and "! scan ..."
-    m = re.match(r"\s*[!/]?\s*(\w+)\s*(.*)", msg.text, re.S)
-    cmd, rest = (m[1].lower(), m[2].strip()) if m else ("", "")
-    running = task is not None and not task.done()
+    word = msg.text.strip().lstrip("!/ ").lower()
+    if word == "stop":
+        if batch: batch["jobs"].clear()
+        batch = None
+        save(None)
+        wake.set()
+        return await msg.reply_text("Stopped. Still logged in.")
+    if word == "status":
+        left = "\n".join(j["text"] for j in batch["jobs"]) if batch else "none"
+        return await msg.reply_text(f"Alive. Waiting for:\n{left}")
+    try: new = make_batch(msg.text)
+    except ValueError as e: return await msg.reply_text(str(e))
+    if not new: return await msg.reply_text(HELP)
+    if batch: return await msg.reply_text("Already running. Send stop first.")
+    batch = new
+    save(batch)
+    wake.set()
+    await msg.reply_text("Started:\n" + "\n".join(j["text"] for j in new["jobs"]))
 
-    if cmd in ("book", "scan", "at", "unbook"):
-        if running: return await msg.reply_text("Already running. Send stop first.")
-        start = None
-        try:
-            if cmd == "at":
-                a = re.match(r"(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)\s+(.+)", rest, re.I | re.S)
-                if not a: raise ValueError("Use: at 7:00 PM slot1 ; slot2")
-                t = parse_time(a[1], short=False)
-                start = datetime.now().replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
-                rest = a[2]
-            jobs = [parse(x.strip()) for x in re.split(r"[;\n]", rest) if x.strip()]
-        except ValueError as e:
-            return await msg.reply_text(str(e))
-        if not 0 < len(jobs) <= MAX_SLOTS:
-            return await msg.reply_text(f"Give 1 to {MAX_SLOTS} slots.")
-        pending = jobs
-        button = "Cancel" if cmd == "unbook" else "Book Now"
-        task = asyncio.create_task(run(context.bot, button, cmd in ("scan", "at"), start))
-        lines = [" | ".join(filter(None, [
-            j["name"],
-            j["time"] and f"{j['time']:%I:%M %p}",
-            j["venue"] and f"venue {j['venue']}",
-            j["date"] and f"{j['date']:%d-%m-%Y}",
-        ])) for j in jobs]
-        await msg.reply_text(f"Started {cmd}:\n" + "\n".join(lines))
-    elif cmd == "stop":
-        if running: task.cancel()
-        await msg.reply_text("Stopped.")
-    elif cmd == "status":
-        left = "\n".join(j["text"] for j in pending) if running else "none"
-        await msg.reply_text(f"Alive. Waiting for:\n{left}")
-    else:
-        await msg.reply_text(HELP)
+async def start_worker(app):
+    global batch
+    try:
+        with open(STATE) as f: batch = make_batch(f.read())
+    except (FileNotFoundError, ValueError): pass
+    app.bot_data["worker"] = asyncio.create_task(worker(app))
+
+async def stop_worker(app):
+    app.bot_data["worker"].cancel()
 
 if __name__ == "__main__":
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).post_init(start_worker).post_stop(stop_worker).build()
     app.add_handler(MessageHandler(filters.TEXT, on_message))
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling()
