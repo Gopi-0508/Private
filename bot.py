@@ -8,30 +8,34 @@ CHAT_ID = int(os.environ["CHAT_ID"])
 REG_NO, PASSWORD = os.environ["REG_NO"], os.environ["PASSWORD"]
 PURPOSE = "To attend the scheduled session"
 URL = "https://learner.saveetha.in/academicevents/event-booking/"
-EVERY = 1        # seconds between refreshes (slower if the page takes longer)
+EVERY = 0.5      # seconds between refreshes (slower if the page takes longer)
 MAX_SLOTS = 10
 MAX_TRIES = 3    # clicks per slot if the portal does not accept the booking
 KEEPALIVE = 60   # idle refresh, keeps the login alive
 RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "0"))  # 0 = run forever
 STATE = "state.txt"  # unfinished command, resumed after a restart
 CARDS = "div.card.shadow-sm.border-0.h-100"
-# Your short timings: @8, @10, @1 (24-hour start hour -> real start time)
-SESSIONS = {8: (8, 0), 10: (9, 45), 13: (13, 15)}
+# An hour without minutes can mean either start time
+SHORT = {10: [(10, 0), (9, 45)], 13: [(13, 0), (13, 15)]}
 batch = None             # the command being worked on
 wake = asyncio.Event()   # set when a new command arrives
 
 class Busy(Exception):
     pass
 
-def parse_time(s, short=True):
+def parse_time(s):
     m = re.fullmatch(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)?\s*", s, re.I)
     if not m: raise ValueError(f"Bad time: {s}")
     hour, minute, ap = int(m[1]), m[2], (m[3] or "").lower()
     if ap: hour = hour % 12 + (12 if ap[0] == "p" else 0)
     elif hour < 7: hour += 12          # @1 means 1 PM
-    if minute is None and short and hour in SESSIONS:
-        hour, minute = SESSIONS[hour]
     return datetime(1900, 1, 1, hour, int(minute or 0))
+
+def slot_times(s):
+    t = parse_time(s)
+    if ":" not in s and t.hour in SHORT:
+        return [t.replace(hour=h, minute=m) for h, m in SHORT[t.hour]]
+    return [t]
 
 def parse(item):
     rest, t, venue, d = item, None, None, None
@@ -50,7 +54,7 @@ def parse(item):
 
     m = re.search(r"@\s*(\d{1,2}(?::\d{2})?(?![\d:])(?:\s*[ap]\.?m\b\.?)?)", rest, re.I)
     if m:
-        t = parse_time(m[1])
+        t = slot_times(m[1])
         rest = rest[:m.start()] + " " + rest[m.end():]
 
     if not venue:                      # "viva @10 1611": last number is the venue
@@ -69,9 +73,9 @@ def matches(text, job):
     name, t, venue, d = job["name"].lower(), job["time"], job["venue"], job["date"]
     if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text): return False
     if t:
-        clock = f"{t.hour % 12 or 12}" + (f":{t.minute:02d}" if t.minute else "")
-        ap = "a" if t.hour < 12 else "p"
-        if not re.search(rf"(?<![\d:]){clock} {ap}\.m\.\s*[-–]", text): return False
+        starts = [f"{x.hour % 12 or 12}" + (f":{x.minute:02d}" if x.minute else "")
+                  + f" {'a' if x.hour < 12 else 'p'}.m." for x in t]
+        if not any(re.search(rf"(?<![\d:]){re.escape(c)}\s*[-–]", text) for c in starts): return False
     if venue and not re.search(rf"venue:\s*{re.escape(venue.lower())}(?!\w)", text): return False
     if d and f"{d:%b} {d.day}, {d.year}".lower() not in text: return False
     return True
@@ -94,15 +98,15 @@ def track(page):
 
 async def settle(page):
     """Waits only as long as the page is really loading."""
-    await page.wait_for_timeout(100)
-    for _ in range(200):
+    await page.wait_for_timeout(30)
+    for _ in range(500):
         if not page.busy: break
-        await page.wait_for_timeout(50)
+        await page.wait_for_timeout(20)
     await page.wait_for_load_state("domcontentloaded")
-    await page.wait_for_timeout(50)
+    await page.wait_for_timeout(20)
 
 async def open_session(p):
-    browser = await p.chromium.launch()
+    browser = await p.chromium.launch(args=["--blink-settings=imagesEnabled=false"])
     try:
         context = await browser.new_context()
         context.set_default_timeout(20000)
@@ -147,7 +151,7 @@ async def load(page, jobs):
 async def click_first(page, jobs, button):
     """Clicks the first card that matches any waiting slot."""
     cards = await page.locator(CARDS).all()
-    texts = [await c.inner_text() for c in cards]
+    texts = await page.locator(CARDS).all_inner_texts()  # one call for all cards
     for job in jobs:
         for i, (card, text) in enumerate(zip(cards, texts)):
             btn = card.locator(f"button:has-text('{button}')")
@@ -161,7 +165,7 @@ async def click_first(page, jobs, button):
             try:
                 await btn.first.click()
                 await settle(page)
-                await page.wait_for_timeout(500)
+                await page.wait_for_timeout(100)
             except Exception as e:
                 print("click:", e)  # verify() finds out what happened
             return job, i
@@ -206,7 +210,7 @@ def make_batch(text):
     if cmd == "at":
         a = re.match(r"(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)\s+(.+)", rest, re.I | re.S)
         if not a: raise ValueError("Use: at 7:00 PM slot1 ; slot2")
-        t = parse_time(a[1], short=False)
+        t = parse_time(a[1])
         start = datetime.now().replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
         prefix, rest = f"at {t:%H:%M}", a[2]
     jobs = [parse(x.strip()) for x in re.split(r"[;\n]", rest) if x.strip()]
@@ -215,12 +219,21 @@ def make_batch(text):
             "button": "Cancel" if cmd == "unbook" else "Book Now",
             "repeat": cmd in ("scan", "at")}
 
+sending = set()
+
+def notify(bot, text, photo=None):
+    """Sends in the background so booking carries on."""
+    t = asyncio.create_task(send(bot, text, photo))
+    sending.add(t)
+    t.add_done_callback(sending.discard)
+
 async def finish(bot, b):
     global batch
     done = "booked" if b["button"] == "Book Now" else "unbooked"
     left = "\n".join(j["text"] for j in b["failed"] + b["jobs"])
     batch = None
     save(None)
+    await asyncio.gather(*sending)  # screenshots first
     await send(bot, f"Finished. Not {done}:\n{left}" if left else f"Finished. All {done}.")
 
 async def book_once(bot, page, b):
@@ -232,13 +245,13 @@ async def book_once(bot, page, b):
     state, shot = await verify(page, job, i, b["button"])
     if state == "done":
         word = "Booked" if b["button"] == "Book Now" else "Unbooked"
-        await send(bot, f"✅ {word}: {job['text']}", shot)
+        notify(bot, f"✅ {word}: {job['text']}", shot)
     elif state == "failed" and b["repeat"] and job["tries"] < MAX_TRIES:
         b["jobs"].append(job)  # button still there, so try again
         await asyncio.sleep(EVERY)
     else:
         b["failed"].append(job)
-        await send(bot, f"⚠️ Not confirmed, check manually: {job['text']}", shot)
+        notify(bot, f"⚠️ Not confirmed, check manually: {job['text']}", shot)
     if batch is b: save(b)
     return True
 
@@ -282,7 +295,10 @@ async def worker(app):
             except Exception as e:
                 errors += 1
                 print("error:", e)
-                if errors == 2: await send(bot, f"Problem, retrying: {str(e)[:200]}")
+                if errors == 2: notify(bot, f"Problem, retrying: {str(e)[:200]}")
+                if isinstance(e, Busy) and page:  # stay logged in, back off a little
+                    await asyncio.sleep(min(errors, 10))
+                    continue
                 if browser:
                     try: await browser.close()
                     except Exception: pass
@@ -292,12 +308,13 @@ async def worker(app):
                 slowest = 30 if isinstance(e, Busy) or errors < 5 else 300
                 await asyncio.sleep(min(3 * 2 ** min(errors - 1, 7), slowest) if errors > 1 else 1)
         if browser: await browser.close()
+    await asyncio.gather(*sending)
     if batch: await send(bot, "Restarting. Your command will resume.")
     app.stop_running()
 
 HELP = """book / scan / unbook slot1 ; slot2
 Example: scan module @8 1851 ; viva @10 1611 ; CIA I @1 4731 #25-12-2026
-@8 = 8:00, @10 = 9:45, @1 = 1:15
+@8 = 8:00, @10 = 10:00 or 9:45, @1 = 1:00 or 1:15
 book = try once, scan = keep refreshing, unbook = cancel
 at 7:00 PM slot1 ; slot2
 status, stop"""
