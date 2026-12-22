@@ -1,50 +1,53 @@
-name: Slot Bot
+name: Booking bot
+
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        type: choice
-        options: [python, java]
-        default: python
-concurrency: slotbot
+  schedule:
+    - cron: "*/30 * * * *"   # queues the next run before this one ends
+
+concurrency:
+  group: booking-bot         # only one bot at a time
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
-  run:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    env:
-      TZ: Asia/Kolkata
-      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-      CHAT_ID: ${{ secrets.CHAT_ID }}
-      REG_NO: ${{ secrets.REG_NO }}
-      PASSWORD: ${{ secrets.PASSWORD }}
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Python
-        if: inputs.version == 'python'
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - name: Install libraries
-        if: inputs.version == 'python'
-        run: pip install python-telegram-bot==21.6 playwright==1.49.0
-      - name: Install browser
-        if: inputs.version == 'python'
-        run: playwright install --with-deps chromium
-      - name: Start bot
-        if: inputs.version == 'python'
-        run: python -u bot.py
+          python-version: "3.12"
 
-      - name: Setup Java
-        if: inputs.version == 'java'
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Run Java bot
-        if: inputs.version == 'java'
-        working-directory: java
+      - name: Install
         run: |
-          mvn -q -B compile
-          mvn -q -B exec:java -Dexec.mainClass=com.microsoft.playwright.CLI -Dexec.args="install --with-deps chromium"
-          mvn -q -B exec:java -Dexec.mainClass=Bot
+          pip install playwright "python-telegram-bot>=21"
+          playwright install --with-deps chromium
+
+      - name: Restore unfinished command
+        uses: actions/cache/restore@v4
+        with:
+          path: state.txt
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Run bot
+        run: python -u booking_bot.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          REG_NO: ${{ secrets.REG_NO }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          TZ: Asia/Kolkata
+          RUN_MINUTES: "340"
+
+      - name: Save unfinished command
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.txt
+          key: state-${{ github.run_id }}
