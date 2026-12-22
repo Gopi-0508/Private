@@ -1,53 +1,71 @@
-name: Booking bot
-
+name: Slot Bot
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        type: choice
+        options: [python, java]
+        default: python
   schedule:
-    - cron: "*/30 * * * *"   # queues the next run before this one ends
-
+    - cron: "*/30 * * * *"   # queues the next run; scheduled runs use Python
 concurrency:
-  group: booking-bot         # only one bot at a time
+  group: slotbot
   cancel-in-progress: false
-
 permissions:
   contents: read
-
 jobs:
-  bot:
-    runs-on: ubuntu-latest
-    timeout-minutes: 355
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      TZ: Asia/Kolkata
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      CHAT_ID: ${{ secrets.CHAT_ID }}
+      REG_NO: ${{ secrets.REG_NO }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+      RUN_MINUTES: "330"     # Python bot exits cleanly before the timeout
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        if: inputs.version != 'java'
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-
-      - name: Install
-        run: |
-          pip install playwright "python-telegram-bot>=21"
-          playwright install --with-deps chromium
-
+          python-version: '3.12'
+      - name: Install libraries
+        if: inputs.version != 'java'
+        run: pip install python-telegram-bot==21.6 playwright==1.49.0
+      - name: Install browser
+        if: inputs.version != 'java'
+        run: playwright install --with-deps chromium
       - name: Restore unfinished command
+        if: inputs.version != 'java'
         uses: actions/cache/restore@v4
         with:
           path: state.txt
-          key: state-${{ github.run_id }}
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: state-
-
-      - name: Run bot
-        run: python -u booking_bot.py
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
-          REG_NO: ${{ secrets.REG_NO }}
-          PASSWORD: ${{ secrets.PASSWORD }}
-          TZ: Asia/Kolkata
-          RUN_MINUTES: "340"
-
+      - name: Start bot
+        if: inputs.version != 'java'
+        run: python -u bot.py
       - name: Save unfinished command
-        if: always()
+        if: always() && inputs.version != 'java' && hashFiles('state.txt') != ''
         uses: actions/cache/save@v4
         with:
           path: state.txt
-          key: state-${{ github.run_id }}
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Setup Java
+        if: inputs.version == 'java'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Run Java bot
+        if: inputs.version == 'java'
+        working-directory: java
+        run: |
+          mvn -q -B compile
+          mvn -q -B exec:java -Dexec.mainClass=com.microsoft.playwright.CLI -Dexec.args="install --with-deps chromium"
+          mvn -q -B exec:java -Dexec.mainClass=Bot
